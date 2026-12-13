@@ -10,13 +10,9 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
-import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupMenu
-import android.widget.ProgressBar
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -28,7 +24,6 @@ import com.zevoxx.youtubevot.data.YouTubeUrl
 import com.zevoxx.youtubevot.player.AudioMixer
 import com.zevoxx.youtubevot.player.PlayerBridge
 import com.zevoxx.youtubevot.player.PlayerWebView
-import com.zevoxx.youtubevot.player.TranslationSync
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -37,295 +32,230 @@ class MainActivity : AppCompatActivity() {
     private lateinit var playerView: PlayerWebView
     private lateinit var bridge: PlayerBridge
     private lateinit var mixer: AudioMixer
-    private lateinit var sync: TranslationSync
     private lateinit var settings: VotSettings
-    private val repository = TranslationRepository()
-
-    private lateinit var urlInput: EditText
+    private lateinit var urlField: TextView
     private lateinit var statusText: TextView
-    private lateinit var translateButton: Button
-    private lateinit var balanceSeek: SeekBar
-    private lateinit var balanceLabel: TextView
-    private lateinit var progress: ProgressBar
-
-    private var currentVideoId: String? = null
+    private lateinit var translateButton: TextView
+    private lateinit var descriptionText: TextView
+    private lateinit var bridgeName: String
+    private val repository = TranslationRepository()
     private var translateJob: Job? = null
+    private var currentVideoId: String? = null
     private var state: TranslationState = TranslationState.Off
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = VotSettings(this)
-        mixer = AudioMixer(this) { runOnUiThread { onTranslationFinished() } }
-        sync = TranslationSync(mixer)
+        bridgeName = "NativeBridge"
         buildUi()
-        mixer.setBalance(settings.balance)
-        mixer.setDucking(settings.duckOriginal)
-        if (settings.translationEnabled) setTranslateButton(true, pending = true)
-        handleIntent(intent)
+
+        val shared = extractSharedUrl(intent)
+        val start = shared ?: START_URL
+        loadUrl(start)
     }
 
-    override fun onNewIntent(intent: Intent) {
+    override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        setIntent(intent)
-        handleIntent(intent)
+        val shared = extractSharedUrl(intent) ?: return
+        loadUrl(shared)
     }
-
-    /** Ловит ссылку из меню «Поделиться» официального YouTube. */
-    private fun handleIntent(intent: Intent?) {
-        if (intent == null) return
-        if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
-            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
-            if (!shared.isNullOrBlank()) {
-                urlInput.setText(shared.trim())
-                loadFromInput(shared)
-                return
-            }
-        }
-        if (intent.action == Intent.ACTION_VIEW) {
-            val data: Uri? = intent.data
-            if (data != null) {
-                urlInput.setText(data.toString())
-                loadFromInput(data.toString())
-            }
-        }
-    }
-
-    // ---------- Интерфейс ----------
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
+            setBackgroundColor(Color.parseColor("#0F0F0F"))
         }
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(16, 16, 8, 8)
+            setPadding(24, 24, 24, 24)
             gravity = Gravity.CENTER_VERTICAL
         }
-        urlInput = EditText(this).apply {
-            hint = "Ссылка на YouTube"
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            imeOptions = EditorInfo.IME_ACTION_GO
-            setTextColor(TEXT)
-            setHintTextColor(DIM)
+        urlField = TextView(this).apply {
+            text = ""
+            hint = "Ссылка на видео YouTube"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#888888"))
+            setBackgroundColor(Color.parseColor("#1F1F1F"))
+            setPadding(28, 22, 28, 22)
             textSize = 14f
-            background = rounded(0xFF242424.toInt(), 20)
-            setPadding(28, 18, 28, 18)
+            maxLines = 1
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_GO) {
-                    loadFromInput(text.toString())
-                    true
-                } else false
-            }
+            setOnClickListener { showUrlInput() }
         }
-        val goButton = Button(this).apply {
+        val openButton = TextView(this).apply {
             text = "Смотреть"
             setTextColor(Color.WHITE)
-            textSize = 13f
-            isAllCaps = false
-            background = rounded(ACCENT, 20)
-            setPadding(28, 18, 28, 18)
-            setOnClickListener { loadFromInput(urlInput.text.toString()) }
+            setBackgroundColor(Color.parseColor("#C1121F"))
+            setPadding(32, 22, 32, 22)
+            textSize = 14f
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).also { it.marginStart = 8 }
+            ).apply { marginStart = 16 }
+            setOnClickListener { showUrlInput() }
         }
-        top.addView(urlInput)
-        top.addView(goButton)
+        top.addView(urlField)
+        top.addView(openButton)
 
-        playerView = PlayerWebView(this)
-        bridge = PlayerBridge(
-            webView = playerView.web,
-            onTick = { positionMs, paused, rate -> runOnUiThread { onPlayerTick(positionMs, paused, rate) } },
-            onEnded = { runOnUiThread { sync.onVideoEnded() } }
-        )
-        playerView.web.addJavascriptInterface(bridge, "NativeBridge")
-        playerView.onPageReady = {
-            playerView.web.postDelayed({
-                bridge.inject()
-                applyAudioMix()
-            }, 800)
+        playerView = PlayerWebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
         }
-
-        val playerHolder = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            setBackgroundColor(Color.BLACK)
-        }
-        playerHolder.addView(
-            playerView,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        )
-        progress = ProgressBar(this).apply {
-            visibility = View.GONE
-            indeterminateTintList = ColorStateList.valueOf(ACCENT)
-        }
-        playerHolder.addView(progress, FrameLayout.LayoutParams(64, 64, Gravity.CENTER))
 
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(PANEL)
-            setPadding(16, 14, 16, 20)
+            setPadding(24, 20, 24, 28)
+            setBackgroundColor(Color.parseColor("#161616"))
         }
 
-        val stateRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        translateButton = Button(this).apply {
-            text = "Перевод: выкл"
-            isAllCaps = false
-            textSize = 14f
+        translateButton = TextView(this).apply {
+            text = "Перевод: вкл…"
             setTextColor(Color.WHITE)
-            background = rounded(0xFF303030.toInt(), 22)
-            setPadding(30, 18, 30, 18)
+            setPadding(28, 20, 28, 20)
+            textSize = 15f
             setOnClickListener { toggleTranslation() }
         }
         statusText = TextView(this).apply {
-            text = "Вставьте ссылку или поделитесь видео из YouTube"
-            setTextColor(DIM)
+            text = "Видео загружается…"
+            setTextColor(Color.parseColor("#AAAAAA"))
             textSize = 12f
-            setPadding(16, 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            maxLines = 2
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = 20 }
         }
-        stateRow.addView(translateButton)
-        stateRow.addView(statusText)
-
-        val balanceRow = LinearLayout(this).apply {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 14, 0, 0)
         }
-        balanceLabel = TextView(this).apply {
-            text = balanceText(settings.balance)
-            setTextColor(TEXT)
+        row.addView(translateButton)
+        row.addView(statusText)
+
+        descriptionText = TextView(this).apply {
+            text = "RU 80% · ORIG 19%"
+            setTextColor(Color.parseColor("#DDDDDD"))
             textSize = 12f
-            width = 200
-        }
-        balanceSeek = SeekBar(this).apply {
-            max = 100
-            progress = (settings.balance * 100).toInt()
-            progressTintList = ColorStateList.valueOf(ACCENT)
-            thumbTintList = ColorStateList.valueOf(ACCENT)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
-                    val v = value / 100f
-                    mixer.setBalance(v)
-                    balanceLabel.text = balanceText(v)
-                    if (fromUser) settings.balance = v
-                    applyAudioMix()
-                }
-
-                override fun onStartTrackingTouch(bar: SeekBar?) {}
-                override fun onStopTrackingTouch(bar: SeekBar?) {}
-            })
-        }
-        balanceRow.addView(balanceLabel)
-        balanceRow.addView(balanceSeek)
-
-        val menuButton = Button(this).apply {
-            text = "•••"
-            setTextColor(TEXT)
-            background = rounded(0xFF303030.toInt(), 18)
-            setOnClickListener { showMenu(this) }
+            setPadding(8, 16, 8, 0)
         }
 
-        bottom.addView(stateRow)
-        bottom.addView(balanceRow)
-        bottom.addView(menuButton)
+        bottom.addView(row)
+        bottom.addView(descriptionText)
 
         root.addView(top)
-        root.addView(playerHolder)
+        root.addView(playerView)
         root.addView(bottom)
         setContentView(root)
-        playerView.loadYouTubeHome()
+
+        mixer = AudioMixer(this) {
+            runOnUiThread { setState(TranslationState.Error("Русская дорожка закончилась")) }
+        }
+        bridge = PlayerBridge(
+            playerView.webView,
+            onTick = { positionMs, paused, rate -> handleTick(positionMs, paused, rate) },
+            onEnded = { runOnUiThread { onTranslationFinished() } }
+        )
+        playerView.attachBridge(bridge, bridgeName)
+
+        urlField.text = ""
+        setState(if (settings.translationEnabled) TranslationState.Preparing("Перевод включён") else TranslationState.Off)
+        applyAudioMix()
     }
 
-    private fun showMenu(anchor: View) {
-        val popup = PopupMenu(this, anchor)
-        popup.menu.add(0, 1, 0, if (settings.duckOriginal) "Приглушать оригинал: вкл" else "Приглушать оригинал: выкл")
-        popup.menu.add(0, 2, 1, "Открыть на YouTube")
-        popup.menu.add(0, 3, 2, "О приложении")
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                1 -> {
-                    settings.duckOriginal = !settings.duckOriginal
-                    mixer.setDucking(settings.duckOriginal)
-                    applyAudioMix()
-                    toast(if (settings.duckOriginal) "Оригинал будет приглушаться" else "Громкость оригинала без изменений")
-                }
-                2 -> openOnYouTube()
-                3 -> toast("YouTube VOT 1.1 — перевод видео Яндекса поверх YouTube")
+    private fun showUrlInput() {
+        val input = android.widget.EditText(this).apply {
+            hint = "https://m.youtube.com/watch?v=…"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#888888"))
+            setBackgroundColor(Color.parseColor("#1F1F1F"))
+            setPadding(32, 24, 32, 24)
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setSingleLine()
+        }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Ссылка на видео")
+            .setView(input)
+            .setPositiveButton("Смотреть") { _, _ ->
+                val text = input.text?.toString().orEmpty()
+                loadFromInput(text)
             }
-            true
+            .setNegativeButton("Отмена", null)
+            .create()
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO) {
+                loadFromInput(input.text?.toString().orEmpty())
+                dialog.dismiss()
+                true
+            } else {
+                false
+            }
         }
-        popup.show()
+        dialog.show()
     }
 
-    private fun openOnYouTube() {
-        val id = currentVideoId
+    /** Ссылка из строки ввода или из «Поделиться»: распознаём ID и грузим мобильный YouTube. */
+    private fun loadFromInput(text: String) {
+        val id = YouTubeUrl.videoId(text)
         if (id == null) {
-            toast("Сначала включите видео")
+            toast("Не понял ссылку на видео")
             return
         }
-        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(YouTubeUrl.watchUrl(id)))) }
-    }
-
-    private fun balanceText(value: Float): String {
-        val original = ((1f - value) * 100).toInt()
-        val russian = (value * 100).toInt()
-        return "RU $russian% · ORIG $original%"
-    }
-
-    private fun rounded(color: Int, radiusDp: Int): GradientDrawable {
-        val radius = radiusDp * resources.displayMetrics.density
-        return GradientDrawable().apply {
-            setColor(color)
-            cornerRadius = radius
-        }
-    }
-
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-
-    // ---------- Загрузка видео ----------
-
-    private fun loadFromInput(raw: String) {
-        val id = YouTubeUrl.extractVideoId(raw)
-        if (id == null) {
-            toast("Не получилось распознать ссылку YouTube")
-            return
-        }
+        lastInputUrl = "https://m.youtube.com/watch?v=" + id
         currentVideoId = id
         translateJob?.cancel()
-        mixer.pause()
-        // Перевод по умолчанию включён: кнопка сразу «Перевод: вкл»
+        mixer.stop()
+        setState(TranslationState.Preparing("Перевод включён"))
         settings.translationEnabled = true
-        setState(TranslationState.Off)
-        setTranslateButton(true, pending = true)
-        progress.visibility = View.GONE
-        playerView.loadMobileVideo(id)
-        statusText.text = "Видео загружается…"
-        playerView.web.postDelayed({ bridge.inject() }, 1200)
-        startTranslation()
+        urlField.text = id
+        playerView.webView.loadUrl(lastInputUrl)
+        playerView.webView.postDelayed({ bridge.inject() }, 1200)
+        playerView.webView.postDelayed({ startTranslation() }, 2500)
     }
 
-    // ---------- Перевод ----------
+    private var lastInputUrl: String = START_URL
+
+    private fun loadUrl(url: String) {
+        currentVideoId = YouTubeUrl.videoId(url)
+        lastInputUrl = url
+        urlField.text = currentVideoId ?: url
+        playerView.webView.loadUrl(url)
+        playerView.webView.post { bridge.inject() }
+        playerView.webView.postDelayed({ bridge.inject() }, 1200)
+        if (currentVideoId != null) {
+            playerView.webView.postDelayed({ startTranslation() }, 2500)
+        }
+    }
+
+    private fun extractSharedUrl(intent: Intent?): String? {
+        if (intent == null) return null
+        val action = intent.action
+        val type = intent.type
+        if (action == Intent.ACTION_SEND && type != null && type.startsWith("text/")) {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
+            val id = YouTubeUrl.videoId(shared) ?: return null
+            return "https://m.youtube.com/watch?v=" + id
+        }
+        if (action == Intent.ACTION_VIEW) {
+            val data: Uri = intent.data ?: return null
+            return "https://m.youtube.com/watch?v=" + (YouTubeUrl.videoId(data.toString()) ?: return null)
+        }
+        return null
+    }
 
     private fun toggleTranslation() {
-        if (state is TranslationState.Off || state is TranslationState.Error) {
-            settings.translationEnabled = true
-            startTranslation()
-        } else {
-            settings.translationEnabled = false
+        val enabled = state is TranslationState.Off || state is TranslationState.Error
+        settings.translationEnabled = enabled
+        if (!enabled) {
             translateJob?.cancel()
-            mixer.pause()
+            mixer.stop()
             setState(TranslationState.Off)
             applyAudioMix()
+        } else {
+            startTranslation()
         }
     }
 
@@ -338,7 +268,11 @@ class MainActivity : AppCompatActivity() {
         translateJob?.cancel()
         setState(TranslationState.Preparing("Перевод запускается…"))
         translateJob = lifecycleScope.launch {
-            val result = repository.prepare(id) { msg -> runOnUiThread { setState(TranslationState.Preparing(msg)) } }
+            // Длительность берём из видео на странице (мс -> с): нужна для поля duration в Protobuf-запросе.
+            val durationSec = (bridge.lastDurationMs / 1000L).coerceAtLeast(0L)
+            val result = repository.prepare(id, durationSec) { msg ->
+                runOnUiThread { setState(TranslationState.Preparing(msg)) }
+            }
             runOnUiThread {
                 result.fold(
                     onSuccess = { url ->
@@ -369,76 +303,70 @@ class MainActivity : AppCompatActivity() {
         if (playing && settings.duckOriginal) {
             bridge.muteOriginal(true)
         } else {
-            bridge.setOriginalVolume((1f - settings.balance).coerceIn(0.05f, 1f))
+            bridge.setOriginalVolume(if (playing) (1f - settings.balance).coerceAtLeast(0.05f) else 1f)
         }
     }
 
-    private fun setState(newState: TranslationState) {
-        state = newState
-        when (newState) {
+    private fun handleTick(positionMs: Long, paused: Boolean, rate: Float) {
+        // Синхронизация отключена намеренно: MediaPlayer сам держит свою позицию,
+        // а расхождение с YouTube поправляется через AudioMixer.seek при готовности дорожки.
+        if (paused && state is TranslationState.Ready) {
+            mixer.pause()
+        }
+        val label = descriptionText.text.toString()
+        if (label.isEmpty()) {
+            val balance = (settings.balance * 100).toInt()
+            descriptionText.text = "RU " + balance + "% · ORIG " + (100 - balance) + "%"
+        }
+    }
+
+    private fun setState(next: TranslationState) {
+        state = next
+        when (next) {
             is TranslationState.Off -> {
+                translateButton.text = "Перевод: выкл"
+                translateButton.setBackgroundColor(Color.parseColor("#333333"))
                 statusText.text = "Перевод выключен"
-                progress.visibility = View.GONE
-                setTranslateButton(false, pending = false)
             }
             is TranslationState.Preparing -> {
-                statusText.text = newState.message
-                progress.visibility = View.VISIBLE
-                setTranslateButton(true, pending = true)
+                translateButton.text = "Перевод: вкл…"
+                translateButton.setBackgroundColor(Color.parseColor("#C1121F"))
+                statusText.text = next.message
             }
             is TranslationState.Ready -> {
+                translateButton.text = "Перевод: вкл"
+                translateButton.setBackgroundColor(Color.parseColor("#1A8C66"))
                 statusText.text = "Русский перевод играет"
-                progress.visibility = View.GONE
-                setTranslateButton(true, pending = false)
             }
             is TranslationState.Error -> {
-                statusText.text = newState.message
-                progress.visibility = View.GONE
-                setTranslateButton(false, pending = false)
+                translateButton.text = "Перевод: ошибка"
+                translateButton.setBackgroundColor(Color.parseColor("#8B0000"))
+                statusText.text = next.message
             }
         }
     }
 
-    private fun setTranslateButton(on: Boolean, pending: Boolean) {
-        translateButton.text = when {
-            !on -> "Перевод: выкл"
-            pending -> "Перевод: вкл…"
-            else -> "Перевод: вкл"
-        }
-        translateButton.background = rounded(if (on) ACCENT else 0xFF303030.toInt(), 22)
-    }
-
-    // ---------- Синхронизация ----------
-
-    private fun onPlayerTick(positionMs: Long, paused: Boolean, rate: Float) {
-        if (state is TranslationState.Ready) {
-            sync.onVideoTick(positionMs, paused, rate)
-        }
+    private fun toast(text: String) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
     }
 
     override fun onPause() {
         super.onPause()
-        mixer.pause()
+        if (state is TranslationState.Ready) mixer.pause()
     }
 
     override fun onResume() {
         super.onResume()
-        if (state is TranslationState.Ready) mixer.play()
+        if (state is TranslationState.Ready && settings.translationEnabled) mixer.play()
     }
 
     override fun onDestroy() {
-        if (isFinishing) {
-            translateJob?.cancel()
-            mixer.release()
-        }
+        translateJob?.cancel()
+        mixer.release()
         super.onDestroy()
     }
 
     companion object {
-        private const val BG = 0xFF0F0F0F.toInt()
-        private const val PANEL = 0xFF1B1B1B.toInt()
-        private const val TEXT = 0xFFF1F1F1.toInt()
-        private const val DIM = 0xFF9A9A9A.toInt()
-        private const val ACCENT = 0xFFE5484D.toInt()
+        private const val START_URL = "https://m.youtube.com/"
     }
 }
