@@ -1,6 +1,5 @@
 package com.zevoxx.youtubevot.data
 
-import android.util.Base64
 import com.zevoxx.youtubevot.util.Logx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,6 +23,11 @@ import javax.crypto.spec.SecretKeySpec
  *
  * Гостевой режим: useNewModel = false (живые голоса требуют авторизации и дают 402),
  * unknown0 (field 6) = 1. url всегда https://youtu.be/ID, duration > 0.
+ *
+ * Ответ VideoTranslationResponse разбирается терпимо: status бывает и числом, и строкой,
+ * ссылка на MP3 лежит в разных полях у разных версий сервера — ищем её по нескольким номерам
+ * и среди всех строковых полей. Если ссылки нет, сырые поля ответа показываются в статусе,
+ * чтобы приложение не висело молча в «Перевод включён».
  */
 class VotClient {
 
@@ -31,7 +35,8 @@ class VotClient {
         val state: String,
         val audioUrl: String? = null,
         val message: String? = null,
-        val remainingTime: Long = 0L
+        val remainingTime: Long = 0L,
+        val raw: String = ""
     )
 
     private var lastBody: ByteArray = ByteArray(0)
@@ -127,8 +132,10 @@ class VotClient {
     }
 
     /**
-     * VideoTranslationResponse:
-     *   1 status   2 remainingTime   6 message   7 url (MP3)
+     * VideoTranslationResponse: номера полей у разных версий сервера плавают.
+     *   1 status (0 готово / 1 в процессе / 2 ошибка либо строка state)
+     *   2 remainingTime
+     *   3…8 — message и/или url дорожки
      */
     private fun parseResponse(code: Int, text: String): Status {
         if (code !in 200..299) {
@@ -140,24 +147,56 @@ class VotClient {
             }
             val message = "Сервер перевода ответил " + code +
                 (if (detail.isNotEmpty()) ": " + detail else "") + hint
-            return Status("failed", null, message, 0L)
+            return Status("failed", null, message, 0L, text.take(120))
         }
+
         val fields = ProtoBuf.parse(lastBody)
         if (fields.isEmpty()) {
-            val jsonStatus = parseJson(text)
-            return jsonStatus ?: Status("pending", null, "Пустой ответ " + text.take(80), 0L)
+            parseJson(text)?.let { return it }
+            return Status("pending", null, "Пустой ответ: " + text.take(80), 0L, text.take(120))
         }
-        val stateField = ProtoBuf.text(fields, 1)
+
+        val audio = findAudioUrl(fields)
+
+        val numericStatus = ProtoBuf.number(fields, 1)
+        val statusText = ProtoBuf.text(fields, 1)?.trim()?.lowercase()
         val remaining = ProtoBuf.number(fields, 2) ?: 0L
-        val message = ProtoBuf.text(fields, 6)
-        val audio = ProtoBuf.text(fields, 7)
+        val message = ProtoBuf.text(fields, 6) ?: ProtoBuf.text(fields, 4) ?: ProtoBuf.text(fields, 8)
 
         val state = when {
-            !audio.isNullOrEmpty() -> "success"
-            stateField.isNullOrEmpty() -> "pending"
-            else -> stateField
+            audio != null -> "success"
+            statusText != null && statusText.any { it.isLetter() } -> {
+                if (statusText.contains("fail") || statusText.contains("error")) "failed" else "pending"
+            }
+            numericStatus == 2L -> "failed"
+            else -> "pending"
         }
-        return Status(state, audio?.takeIf { it.isNotEmpty() }, message?.takeIf { it.isNotEmpty() }, remaining)
+
+        val raw = "status=" + (numericStatus?.toString() ?: statusText ?: "?") +
+            " remaining=" + remaining +
+            " полей=" + fields.size +
+            (if (message != null) " msg=" + message.take(60) else "")
+
+        return Status(state, audio, message?.takeIf { it.isNotEmpty() }, remaining, raw)
+    }
+
+    /** Первое строковое поле, похожее на адрес дорожки. */
+    private fun findAudioUrl(fields: List<ProtoBuf.Field>): String? {
+        val preferred = listOf(7, 6, 5, 3, 4)
+        for (n in preferred) {
+            val v = ProtoBuf.text(fields, n)?.trim()
+            if (v != null && looksLikeAudio(v)) return v
+        }
+        return fields.filter { it.wireType == 2 }
+            .map { it.asText().trim() }
+            .firstOrNull { looksLikeAudio(it) }
+    }
+
+    private fun looksLikeAudio(value: String): Boolean {
+        if (!value.startsWith("http")) return false
+        val lower = value.lowercase()
+        return lower.contains(".mp3") || lower.contains("audio") || lower.contains("translation") ||
+            lower.contains("vtrans") || lower.contains(".m4a") || lower.contains(".opus")
     }
 
     private fun parseJson(text: String): Status? {
@@ -167,7 +206,13 @@ class VotClient {
             val state = root.optString("status", root.optString("state", "pending"))
             val result = root.optJSONObject("result") ?: root.optJSONObject("data")
             val audio = (result?.optString("url") ?: root.optString("url")).takeIf { !it.isNullOrEmpty() }
-            Status(state, audio, root.optString("message").takeIf { it.isNotEmpty() }, 0L)
+            Status(
+                state,
+                audio,
+                root.optString("message").takeIf { it.isNotEmpty() },
+                0L,
+                text.take(120)
+            )
         } catch (t: Throwable) {
             null
         }
@@ -178,16 +223,6 @@ class VotClient {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
         return mac.doFinal(data).joinToString("") { "%02x".format(it) }
-    }
-
-    /**
-     * HMAC-SHA256 в base64 — запасной формат подписи, если сервер ждёт его, а не hex.
-     * Пробуется автоматически, когда первый запрос вернул 403.
-     */
-    private fun hmacBase64(key: String, data: ByteArray): String {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
-        return Base64.encodeToString(mac.doFinal(data), Base64.NO_WRAP)
     }
 
     private fun readAll(input: java.io.InputStream): ByteArray {
