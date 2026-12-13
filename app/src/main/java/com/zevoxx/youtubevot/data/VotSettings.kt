@@ -6,8 +6,9 @@ import android.content.Context
 class VotSettings(context: Context) {
     private val prefs = context.getSharedPreferences("vot_settings", Context.MODE_PRIVATE)
 
+    /** По умолчанию перевод включён: включается сразу при запуске ролика. */
     var translationEnabled: Boolean
-        get() = prefs.getBoolean("enabled", false)
+        get() = prefs.getBoolean("enabled", true)
         set(value) = prefs.edit().putBoolean("enabled", value).apply()
 
     var balance: Float
