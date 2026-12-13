@@ -6,29 +6,37 @@ import kotlinx.coroutines.delay
 class TranslationRepository(private val client: VotClient = VotClient()) {
 
     suspend fun prepare(videoId: String, onProgress: (String) -> Unit): Result<String> {
-        val first = runCatching { client.requestTranslation(videoId) }
-            .getOrElse { error -> return Result.failure(error) }
+        val first: VotClient.Status = try {
+            client.requestTranslation(videoId)
+        } catch (t: Throwable) {
+            return Result.failure(t)
+        }
 
-        first.audioUrl?.let { return Result.success(it) }
+        val readyNow = first.audioUrl
+        if (readyNow != null) return Result.success(readyNow)
         if (first.state == "failed") {
             return Result.failure(Exception(first.message ?: "Перевод не удался"))
         }
 
         var attempt = 0
         while (attempt < MAX_ATTEMPTS) {
-            onProgress("Перевод готовится… опрос $attempt")
+            onProgress("Перевод готовится… (" + attempt + ")")
             delay(POLL_MS)
-            val status = runCatching { client.checkStatus(videoId) }.getOrNull() ?: run {
-                attempt++
-                continue
+            val status: VotClient.Status? = try {
+                client.checkStatus(videoId)
+            } catch (t: Throwable) {
+                null
             }
-            status.audioUrl?.let { return Result.success(it) }
-            if (status.state == "failed") {
-                return Result.failure(Exception(status.message ?: "Перевод не удался"))
+            if (status != null) {
+                val url = status.audioUrl
+                if (url != null) return Result.success(url)
+                if (status.state == "failed") {
+                    return Result.failure(Exception(status.message ?: "Перевод не удался"))
+                }
             }
             attempt++
         }
-        return Result.failure(Exception("Перевод не успел за ${MAX_ATTEMPTS * POLL_MS / 1000} секунд"))
+        return Result.failure(Exception("Перевод не успел за " + (MAX_ATTEMPTS * POLL_MS / 1000) + " секунд"))
     }
 
     companion object {
