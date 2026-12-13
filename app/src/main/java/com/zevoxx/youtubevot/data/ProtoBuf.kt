@@ -1,11 +1,14 @@
 package com.zevoxx.youtubevot.data
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Минимальный Protobuf-редактор: без внешних библиотек, только то, что нужно протоколу VOT.
  *
- * Запись: varint (ключ = номер поля << 3 | тип), length-delimited (строки и вложенные сообщения).
+ * Запись: varint (ключ = номер поля << 3 | тип), length-delimited (строки и вложенные сообщения),
+ * double (тип 1, little-endian 8 байт) — поле duration в VOT-запросе именно double.
  * Разбор: все поля собираются в список [Field] и отдаются вызывающему коду, который читает нужные.
  */
 object ProtoBuf {
@@ -22,6 +25,15 @@ object ProtoBuf {
         fun bool(field: Int, value: Boolean): Writer {
             key(field, 0)
             rawVarint(if (value) 1L else 0L)
+            return this
+        }
+
+        /** double в Protobuf — это wire type 1 (64 бита, little-endian). */
+        fun double(field: Int, value: Double): Writer {
+            key(field, 1)
+            val buf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            buf.putDouble(value)
+            out.write(buf.array())
             return this
         }
 
@@ -66,8 +78,14 @@ object ProtoBuf {
         }
     }
 
-    /** Одно прочитанное поле. Для varint — [long], для length-delimited — [bytes]. */
-    class Field(val number: Int, val wireType: Int, val long: Long = 0L, val bytes: ByteArray? = null) {
+    /** Одно прочитанное поле. Для varint — [long], для double — [double], иначе [bytes]. */
+    class Field(
+        val number: Int,
+        val wireType: Int,
+        val long: Long = 0L,
+        val double: Double = 0.0,
+        val bytes: ByteArray? = null
+    ) {
         fun asText(): String = bytes?.toString(Charsets.UTF_8) ?: ""
     }
 
@@ -88,6 +106,8 @@ object ProtoBuf {
                 }
                 1 -> {
                     if (pos + 8 > data.size) break
+                    val d = ByteBuffer.wrap(data, pos, 8).order(ByteOrder.LITTLE_ENDIAN).double
+                    fields.add(Field(number, 1, double = d))
                     pos += 8
                 }
                 2 -> {
@@ -112,9 +132,14 @@ object ProtoBuf {
     fun text(fields: List<Field>, number: Int): String? =
         fields.firstOrNull { it.number == number && it.wireType == 2 }?.asText()
 
-    /** Число поля по номеру (для varint). */
-    fun number(fields: List<Field>, number: Int): Long? =
-        fields.firstOrNull { it.number == number && it.wireType == 0 }?.long
+    /** Число поля по номеру: varint или double. */
+    fun number(fields: List<Field>, number: Int): Long? {
+        val varint = fields.firstOrNull { it.number == number && it.wireType == 0 }
+        if (varint != null) return varint.long
+        val dbl = fields.firstOrNull { it.number == number && it.wireType == 1 }
+        if (dbl != null) return dbl.double.toLong()
+        return null
+    }
 
     private fun readVarint(data: ByteArray, start: Int): Pair<Long, Int>? {
         var result = 0L
