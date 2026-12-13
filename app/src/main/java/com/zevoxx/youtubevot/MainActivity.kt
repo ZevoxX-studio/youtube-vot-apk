@@ -1,18 +1,13 @@
 package com.zevoxx.youtubevot
 
 import android.content.Intent
-import android.content.res.ColorStateList
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
-import android.view.View
 import android.view.inputmethod.EditorInfo
-import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -25,6 +20,7 @@ import com.zevoxx.youtubevot.player.AudioMixer
 import com.zevoxx.youtubevot.player.PlayerBridge
 import com.zevoxx.youtubevot.player.PlayerWebView
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
@@ -42,6 +38,7 @@ class MainActivity : AppCompatActivity() {
     private var translateJob: Job? = null
     private var currentVideoId: String? = null
     private var state: TranslationState = TranslationState.Off
+    private var lastInputUrl: String = START_URL
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -136,7 +133,7 @@ class MainActivity : AppCompatActivity() {
         row.addView(statusText)
 
         descriptionText = TextView(this).apply {
-            text = "RU 80% · ORIG 19%"
+            text = balanceText(settings.balance)
             setTextColor(Color.parseColor("#DDDDDD"))
             textSize = 12f
             setPadding(8, 16, 8, 0)
@@ -154,15 +151,14 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { setState(TranslationState.Error("Русская дорожка закончилась")) }
         }
         bridge = PlayerBridge(
-            playerView.webView,
+            playerView.web,
             onTick = { positionMs, paused, rate -> handleTick(positionMs, paused, rate) },
             onEnded = { runOnUiThread { onTranslationFinished() } }
         )
-        playerView.attachBridge(bridge, bridgeName)
+        playerView.web.addJavascriptInterface(bridge, bridgeName)
 
         urlField.text = ""
         setState(if (settings.translationEnabled) TranslationState.Preparing("Перевод включён") else TranslationState.Off)
-        applyAudioMix()
     }
 
     private fun showUrlInput() {
@@ -180,8 +176,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Ссылка на видео")
             .setView(input)
             .setPositiveButton("Смотреть") { _, _ ->
-                val text = input.text?.toString().orEmpty()
-                loadFromInput(text)
+                loadFromInput(input.text?.toString().orEmpty())
             }
             .setNegativeButton("Отмена", null)
             .create()
@@ -199,7 +194,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Ссылка из строки ввода или из «Поделиться»: распознаём ID и грузим мобильный YouTube. */
     private fun loadFromInput(text: String) {
-        val id = YouTubeUrl.videoId(text)
+        val id = YouTubeUrl.extractVideoId(text)
         if (id == null) {
             toast("Не понял ссылку на видео")
             return
@@ -209,24 +204,25 @@ class MainActivity : AppCompatActivity() {
         translateJob?.cancel()
         mixer.stop()
         setState(TranslationState.Preparing("Перевод включён"))
+        // Перевод по умолчанию включён: кнопка сразу «Перевод: вкл…»
         settings.translationEnabled = true
         urlField.text = id
-        playerView.webView.loadUrl(lastInputUrl)
-        playerView.webView.postDelayed({ bridge.inject() }, 1200)
-        playerView.webView.postDelayed({ startTranslation() }, 2500)
+        playerView.web.loadUrl(lastInputUrl)
+        playerView.web.postDelayed({ bridge.inject() }, 1200)
+        playerView.web.postDelayed({ startTranslation() }, 2500)
     }
 
-    private var lastInputUrl: String = START_URL
-
     private fun loadUrl(url: String) {
-        currentVideoId = YouTubeUrl.videoId(url)
+        currentVideoId = YouTubeUrl.extractVideoId(url)
         lastInputUrl = url
         urlField.text = currentVideoId ?: url
-        playerView.webView.loadUrl(url)
-        playerView.webView.post { bridge.inject() }
-        playerView.webView.postDelayed({ bridge.inject() }, 1200)
+        playerView.web.loadUrl(url)
+        playerView.web.post { bridge.inject() }
+        playerView.web.postDelayed({ bridge.inject() }, 1200)
         if (currentVideoId != null) {
-            playerView.webView.postDelayed({ startTranslation() }, 2500)
+            settings.translationEnabled = true
+            setState(TranslationState.Preparing("Перевод включён"))
+            playerView.web.postDelayed({ startTranslation() }, 2500)
         }
     }
 
@@ -236,12 +232,13 @@ class MainActivity : AppCompatActivity() {
         val type = intent.type
         if (action == Intent.ACTION_SEND && type != null && type.startsWith("text/")) {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
-            val id = YouTubeUrl.videoId(shared) ?: return null
+            val id = YouTubeUrl.extractVideoId(shared) ?: return null
             return "https://m.youtube.com/watch?v=" + id
         }
         if (action == Intent.ACTION_VIEW) {
             val data: Uri = intent.data ?: return null
-            return "https://m.youtube.com/watch?v=" + (YouTubeUrl.videoId(data.toString()) ?: return null)
+            val id = YouTubeUrl.extractVideoId(data.toString()) ?: return null
+            return "https://m.youtube.com/watch?v=" + id
         }
         return null
     }
@@ -251,7 +248,7 @@ class MainActivity : AppCompatActivity() {
         settings.translationEnabled = enabled
         if (!enabled) {
             translateJob?.cancel()
-            mixer.stop()
+            mixer.pause()
             setState(TranslationState.Off)
             applyAudioMix()
         } else {
@@ -268,8 +265,15 @@ class MainActivity : AppCompatActivity() {
         translateJob?.cancel()
         setState(TranslationState.Preparing("Перевод запускается…"))
         translateJob = lifecycleScope.launch {
-            // Длительность берём из видео на странице (мс -> с): нужна для поля duration в Protobuf-запросе.
-            val durationSec = (bridge.lastDurationMs / 1000L).coerceAtLeast(0L)
+            // Ждём реальную длительность из плеера: при duration = 0 сервер отвечает 400.
+            var durationSec = bridge.lastDurationMs / 1000.0
+            var waited = 0
+            while (durationSec <= 0.0 && waited < 30) {
+                delay(500)
+                waited++
+                durationSec = bridge.lastDurationMs / 1000.0
+            }
+            if (durationSec <= 0.0) durationSec = FALLBACK_DURATION_SEC
             val result = repository.prepare(id, durationSec) { msg ->
                 runOnUiThread { setState(TranslationState.Preparing(msg)) }
             }
@@ -308,16 +312,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleTick(positionMs: Long, paused: Boolean, rate: Float) {
-        // Синхронизация отключена намеренно: MediaPlayer сам держит свою позицию,
-        // а расхождение с YouTube поправляется через AudioMixer.seek при готовности дорожки.
-        if (paused && state is TranslationState.Ready) {
-            mixer.pause()
-        }
-        val label = descriptionText.text.toString()
-        if (label.isEmpty()) {
-            val balance = (settings.balance * 100).toInt()
-            descriptionText.text = "RU " + balance + "% · ORIG " + (100 - balance) + "%"
-        }
+        if (paused && state is TranslationState.Ready) mixer.pause()
+        descriptionText.text = balanceText(settings.balance)
+    }
+
+    private fun balanceText(value: Float): String {
+        val original = ((1f - value) * 100).toInt()
+        val russian = (value * 100).toInt()
+        return "RU " + russian + "% · ORIG " + original + "%"
     }
 
     private fun setState(next: TranslationState) {
@@ -368,5 +370,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val START_URL = "https://m.youtube.com/"
+        /** Если плеер так и не отдал длительность — ставим ненулевую заглушку. */
+        private const val FALLBACK_DURATION_SEC = 300.0
     }
 }
