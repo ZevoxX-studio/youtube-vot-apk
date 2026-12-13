@@ -23,13 +23,10 @@ class TranslationRepository(private val client: VotClient = VotClient()) {
         if (first.state == "failed") {
             return Result.failure(Exception(first.message ?: "Перевод не удался"))
         }
-        if (first.state == "success" && first.audioUrl == null) {
-            onProgress("Сервер принял запрос, но ссылка на дорожку не пришла")
-        }
 
         var attempt = 0
         while (attempt < MAX_ATTEMPTS) {
-            if (attempt > 0 && attempt % 3 == 0) onProgress("Перевод готовится… (" + attempt + ")")
+            if (attempt > 0 && attempt % 4 == 0) onProgress("Перевод готовится… (" + attempt + ")")
             delay(POLL_MS)
             val status: VotClient.Status? = try {
                 client.checkStatus(videoId, durationSeconds = durationSeconds)
