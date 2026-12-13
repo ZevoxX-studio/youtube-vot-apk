@@ -60,6 +60,7 @@ class MainActivity : AppCompatActivity() {
         buildUi()
         mixer.setBalance(settings.balance)
         mixer.setDucking(settings.duckOriginal)
+        if (settings.translationEnabled) setTranslateButton(true, pending = true)
         handleIntent(intent)
     }
 
@@ -69,25 +70,24 @@ class MainActivity : AppCompatActivity() {
         handleIntent(intent)
     }
 
-    /** Ловит ссылку из меню «Поделиться» официального YouTube и из открытия ссылки. */
+    /** Ловит ссылку из меню «Поделиться» официального YouTube. */
     private fun handleIntent(intent: Intent?) {
-        if (intent != null) {
-            if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
-                val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
-                if (!shared.isNullOrBlank()) {
-                    urlInput.setText(shared.trim())
-                    loadFromInput(shared)
-                    return
-                }
-            }
-            if (intent.action == Intent.ACTION_VIEW && intent.data != null) {
-                val data: Uri = intent.data!!
-                urlInput.setText(data.toString())
-                loadFromInput(data.toString())
+        if (intent == null) return
+        if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!shared.isNullOrBlank()) {
+                urlInput.setText(shared.trim())
+                loadFromInput(shared)
                 return
             }
         }
-        if (currentVideoId == null) playerView.web.loadUrl("file:///android_asset/player.html")
+        if (intent.action == Intent.ACTION_VIEW) {
+            val data: Uri? = intent.data
+            if (data != null) {
+                urlInput.setText(data.toString())
+                loadFromInput(data.toString())
+            }
+        }
     }
 
     // ---------- Интерфейс ----------
@@ -144,6 +144,12 @@ class MainActivity : AppCompatActivity() {
             onEnded = { runOnUiThread { sync.onVideoEnded() } }
         )
         playerView.web.addJavascriptInterface(bridge, "NativeBridge")
+        playerView.onPageReady = {
+            playerView.web.postDelayed({
+                bridge.inject()
+                applyAudioMix()
+            }, 800)
+        }
 
         val playerHolder = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -183,8 +189,8 @@ class MainActivity : AppCompatActivity() {
             setTextColor(DIM)
             textSize = 12f
             setPadding(16, 0, 0, 0)
-            maxLines = 2
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 2
         }
         stateRow.addView(translateButton)
         stateRow.addView(statusText)
@@ -198,7 +204,7 @@ class MainActivity : AppCompatActivity() {
             text = balanceText(settings.balance)
             setTextColor(TEXT)
             textSize = 12f
-            width = 210
+            width = 200
         }
         balanceSeek = SeekBar(this).apply {
             max = 100
@@ -212,10 +218,10 @@ class MainActivity : AppCompatActivity() {
                     mixer.setBalance(v)
                     balanceLabel.text = balanceText(v)
                     if (fromUser) settings.balance = v
+                    applyAudioMix()
                 }
 
                 override fun onStartTrackingTouch(bar: SeekBar?) {}
-
                 override fun onStopTrackingTouch(bar: SeekBar?) {}
             })
         }
@@ -237,6 +243,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(playerHolder)
         root.addView(bottom)
         setContentView(root)
+        playerView.loadYouTubeHome()
     }
 
     private fun showMenu(anchor: View) {
@@ -249,10 +256,11 @@ class MainActivity : AppCompatActivity() {
                 1 -> {
                     settings.duckOriginal = !settings.duckOriginal
                     mixer.setDucking(settings.duckOriginal)
+                    applyAudioMix()
                     toast(if (settings.duckOriginal) "Оригинал будет приглушаться" else "Громкость оригинала без изменений")
                 }
                 2 -> openOnYouTube()
-                3 -> toast("YouTube VOT 1.0 — русский перевод видео через API Яндекса")
+                3 -> toast("YouTube VOT 1.1 — перевод видео Яндекса поверх YouTube")
             }
             true
         }
@@ -295,13 +303,15 @@ class MainActivity : AppCompatActivity() {
         currentVideoId = id
         translateJob?.cancel()
         mixer.pause()
+        // Перевод по умолчанию включён: кнопка сразу «Перевод: вкл»
+        settings.translationEnabled = true
         setState(TranslationState.Off)
+        setTranslateButton(true, pending = true)
         progress.visibility = View.GONE
-        playerView.web.loadUrl("file:///android_asset/player.html")
-        playerView.web.postDelayed({ bridge.loadVideo(id) }, 600)
+        playerView.loadMobileVideo(id)
         statusText.text = "Видео загружается…"
-        setTranslateButton(false)
-        if (settings.translationEnabled) startTranslation()
+        playerView.web.postDelayed({ bridge.inject() }, 1200)
+        startTranslation()
     }
 
     // ---------- Перевод ----------
@@ -315,6 +325,7 @@ class MainActivity : AppCompatActivity() {
             translateJob?.cancel()
             mixer.pause()
             setState(TranslationState.Off)
+            applyAudioMix()
         }
     }
 
@@ -327,9 +338,7 @@ class MainActivity : AppCompatActivity() {
         translateJob?.cancel()
         setState(TranslationState.Preparing("Перевод запускается…"))
         translateJob = lifecycleScope.launch {
-            val result = repository.prepare(id) { msg ->
-                runOnUiThread { setState(TranslationState.Preparing(msg)) }
-            }
+            val result = repository.prepare(id) { msg -> runOnUiThread { setState(TranslationState.Preparing(msg)) } }
             runOnUiThread {
                 result.fold(
                     onSuccess = { url ->
@@ -337,11 +346,14 @@ class MainActivity : AppCompatActivity() {
                         if (mixer.load(url)) {
                             mixer.setBalance(settings.balance)
                             mixer.play()
+                            applyAudioMix()
                         } else {
                             setState(TranslationState.Error("Не удалось загрузить русскую дорожку"))
                         }
                     },
-                    onFailure = { err -> setState(TranslationState.Error(err.message ?: "Перевод недоступен")) }
+                    onFailure = { err ->
+                        setState(TranslationState.Error(err.message ?: "Перевод недоступен"))
+                    }
                 )
             }
         }
@@ -351,41 +363,57 @@ class MainActivity : AppCompatActivity() {
         setState(TranslationState.Error("Русская дорожка закончилась"))
     }
 
+    /** Отдаёт в YouTube приглушение/громкость оригинала под текущий баланс ползунка. */
+    private fun applyAudioMix() {
+        val playing = state is TranslationState.Ready
+        if (playing && settings.duckOriginal) {
+            bridge.muteOriginal(true)
+        } else {
+            bridge.setOriginalVolume((1f - settings.balance).coerceIn(0.05f, 1f))
+        }
+    }
+
     private fun setState(newState: TranslationState) {
         state = newState
         when (newState) {
             is TranslationState.Off -> {
                 statusText.text = "Перевод выключен"
                 progress.visibility = View.GONE
-                setTranslateButton(false)
+                setTranslateButton(false, pending = false)
             }
             is TranslationState.Preparing -> {
                 statusText.text = newState.message
                 progress.visibility = View.VISIBLE
-                setTranslateButton(true)
+                setTranslateButton(true, pending = true)
             }
             is TranslationState.Ready -> {
                 statusText.text = "Русский перевод играет"
                 progress.visibility = View.GONE
-                setTranslateButton(true)
+                setTranslateButton(true, pending = false)
             }
             is TranslationState.Error -> {
                 statusText.text = newState.message
                 progress.visibility = View.GONE
-                setTranslateButton(false)
+                setTranslateButton(false, pending = false)
             }
         }
     }
 
-    private fun setTranslateButton(on: Boolean) {
-        translateButton.text = if (on) "Выключить перевод" else "Перевод: выкл"
+    private fun setTranslateButton(on: Boolean, pending: Boolean) {
+        translateButton.text = when {
+            !on -> "Перевод: выкл"
+            pending -> "Перевод: вкл…"
+            else -> "Перевод: вкл"
+        }
         translateButton.background = rounded(if (on) ACCENT else 0xFF303030.toInt(), 22)
     }
 
-    // ---------- Синхронизация с видео ----------
+    // ---------- Синхронизация ----------
 
     private fun onPlayerTick(positionMs: Long, paused: Boolean, rate: Float) {
-        if (state is TranslationState.Ready) sync.onVideoTick(positionMs, paused, rate)
+        if (state is TranslationState.Ready) {
+            sync.onVideoTick(positionMs, paused, rate)
+        }
     }
 
     override fun onPause() {
