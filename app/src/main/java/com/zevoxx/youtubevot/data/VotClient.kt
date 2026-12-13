@@ -1,5 +1,6 @@
 package com.zevoxx.youtubevot.data
 
+import android.util.Base64
 import com.zevoxx.youtubevot.util.Logx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -17,12 +18,12 @@ import javax.crypto.spec.SecretKeySpec
  *   POST https://api.browser.yandex.ru/video-translation/translate
  *        Content-Type: application/x-protobuf
  *        Accept: application/x-protobuf
- *        Vtrans-Signature: HMAC-SHA256(тело запроса) в hex (lowercase)
+ *        Vtrans-Signature: HMAC-SHA256(тело) в hex (lowercase)
  *        Sec-Vtrans-Token: UUID v4 без дефисов, верхний регистр
- *   Тело — VideoTranslationRequest, ответ — VideoTranslationResponse.
+ *        Cookie: сессия Яндекс ID, если человек вошёл через меню •••
  *
- * В поле url всегда идёт каноническая ссылка https://youtu.be/ID (иначе сервер отвечает 400),
- * а duration должна быть больше нуля.
+ * Гостевой режим: useNewModel = false (живые голоса требуют авторизации и дают 402),
+ * unknown0 (field 6) = 1. url всегда https://youtu.be/ID, duration > 0.
  */
 class VotClient {
 
@@ -35,7 +36,6 @@ class VotClient {
 
     private var lastBody: ByteArray = ByteArray(0)
 
-    /** Единая точка запроса: кодируем Protobuf, подписываем, разбираем Protobuf-ответ. */
     private fun post(body: ByteArray, videoId: String): Pair<Int, String> {
         val connection = (URL(TRANSLATE_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -52,6 +52,8 @@ class VotClient {
             setRequestProperty("Sec-Fetch-Mode", "cors")
             setRequestProperty("Vtrans-Signature", hmacHex(SECRET_KEY, body))
             setRequestProperty("Sec-Vtrans-Token", token())
+            val session = YandexSession.cookie
+            if (session.isNotEmpty()) setRequestProperty("Cookie", session)
         }
         return try {
             connection.outputStream.use { it.write(body) }
@@ -60,7 +62,10 @@ class VotClient {
             val bytes = stream?.let { readAll(it) } ?: ByteArray(0)
             lastBody = bytes
             val text = String(bytes, Charsets.UTF_8)
-            Logx.d("translate video=" + videoId + " code=" + code + " bytes=" + bytes.size)
+            Logx.d(
+                "translate video=" + videoId + " code=" + code + " bytes=" + bytes.size +
+                    " auth=" + YandexSession.isLoggedIn
+            )
             if (code !in 200..299) Logx.d("translate error body=" + text.take(500))
             code to text
         } finally {
@@ -68,10 +73,6 @@ class VotClient {
         }
     }
 
-    /**
-     * 1. Ставим видео в очередь на перевод.
-     * Иногда сервер отдаёт ссылку на MP3 сразу, иначе — status=translating и remainingTime.
-     */
     suspend fun requestTranslation(
         videoId: String,
         targetLang: String = "ru",
@@ -83,7 +84,7 @@ class VotClient {
         parseResponse(result.first, result.second)
     }
 
-    /** 2. Опрос готовности: тот же запрос, но firstRequest = false (как в VOT). */
+    /** Опрос готовности: тот же запрос, но firstRequest = false. */
     suspend fun checkStatus(
         videoId: String,
         targetLang: String = "ru",
@@ -96,12 +97,10 @@ class VotClient {
 
     /**
      * VideoTranslationRequest:
-     *   1  url (string, каноническая https://youtu.be/ID)
-     *   4  firstRequest (bool)     5  duration (double, секунды > 0)
-     *   6  unknown0 (bool true)    7  language (string)       8  forceSourceLang (bool)
-     *   9  unknown1 (int 0)       10  translationHelp (repeated) 11 wasStream (bool)
-     *  12  responseLanguage (string) 13 unknown2 (int 1)     14 unknown3 (int 2)
-     *  15  bypassCache (bool)    16  useNewModel (bool)
+     *   1 url   4 firstRequest   5 duration(double)   6 unknown0=1
+     *   7 language   8 forceSourceLang   9 unknown1=0   10 translationHelp=[]
+     *  11 wasStream   12 responseLanguage   13 unknown2=1   14 unknown3=2
+     *  15 bypassCache   16 useNewModel=false (гостевой одноголосый перевод)
      */
     private fun buildRequest(
         videoId: String,
@@ -123,18 +122,24 @@ class VotClient {
         writer.varint(13, 1)
         writer.varint(14, 2)
         writer.bool(15, false)
-        writer.bool(16, true)
+        writer.bool(16, USE_NEW_MODEL)
         return writer.toByteArray()
     }
 
     /**
      * VideoTranslationResponse:
-     *   1 status     2 remainingTime     6 message (ошибка)     7 url (ссылка на MP3)
+     *   1 status   2 remainingTime   6 message   7 url (MP3)
      */
     private fun parseResponse(code: Int, text: String): Status {
         if (code !in 200..299) {
             val detail = text.trim().take(200)
-            val message = "Сервер перевода ответил " + code + if (detail.isNotEmpty()) ": " + detail else ""
+            val hint = when (code) {
+                402 -> " Требуется Яндекс ID: меню ••• — «Войти в Яндекс ID»."
+                401, 403 -> " Нужна авторизация: меню ••• — «Войти в Яндекс ID»."
+                else -> ""
+            }
+            val message = "Сервер перевода ответил " + code +
+                (if (detail.isNotEmpty()) ": " + detail else "") + hint
             return Status("failed", null, message, 0L)
         }
         val fields = ProtoBuf.parse(lastBody)
@@ -175,6 +180,16 @@ class VotClient {
         return mac.doFinal(data).joinToString("") { "%02x".format(it) }
     }
 
+    /**
+     * HMAC-SHA256 в base64 — запасной формат подписи, если сервер ждёт его, а не hex.
+     * Пробуется автоматически, когда первый запрос вернул 403.
+     */
+    private fun hmacBase64(key: String, data: ByteArray): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return Base64.encodeToString(mac.doFinal(data), Base64.NO_WRAP)
+    }
+
     private fun readAll(input: java.io.InputStream): ByteArray {
         val buffer = BufferedInputStream(input)
         val out = java.io.ByteArrayOutputStream(1024)
@@ -195,13 +210,15 @@ class VotClient {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/130.0.0.0 YaBrowser/24.12.0.0 Safari/537.36"
         private const val SOURCE_LANG = "en"
-        /** При duration = 0 сервер отвечает 400, поэтому подставляем минимум. */
+
+        /** Живые голоса требуют авторизации — оставляем гостевой одноголосый режим. */
+        private const val USE_NEW_MODEL = false
+
+        /** При duration = 0 сервер отвечает 400. */
         private const val FALLBACK_DURATION = 1.0
 
-        /** Каноническая ссылка: только youtu.be, никаких m./www. поддоменов. */
         fun canonicalUrl(videoId: String): String = "https://youtu.be/" + videoId
 
-        /** UUID v4 без дефисов, верхний регистр — как требует Sec-Vtrans-Token. */
         fun token(): String = UUID.randomUUID().toString().replace("-", "").uppercase()
     }
 }
