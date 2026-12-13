@@ -11,14 +11,13 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Клиент перевода видео Яндекса — тот же протокол, что использует открытый проект
- * Voice Over Translation (VOT): api.browser.yandex.ru/video-translation/*.
+ * Клиент перевода видео Яндекса — по протоколу открытого проекта Voice Over Translation (VOT).
  *
- *   POST /translate                  — поставить видео в перевод (тело + HMAC-SHA256 в заголовках)
- *   GET  /translate/status?videoId=… — узнать готовность
+ *   POST https://api.browser.yandex.ru/video-translation/translate
+ *   GET  https://api.browser.yandex.ru/video-translation/translate/status?videoId=…
  *
- * Ответ примерно такой: { "status": "translating" | "success" | "failed",
- *                          "result": { "url": "https://…mp3" } }
+ * Ответ обычно такой: { "status": "translating" | "success" | "failed",
+ *                       "result": { "url": "https://…mp3" } }
  */
 class VotClient {
 
@@ -38,7 +37,7 @@ class VotClient {
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", USER_AGENT)
             setRequestProperty("Accept", "application/json")
-            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            headers.forEach { entry -> setRequestProperty(entry.key, entry.value) }
             if (body != null) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
@@ -62,50 +61,61 @@ class VotClient {
             put("targetLang", targetLang)
             put("sourceLang", "auto")
             put("requestLang", targetLang)
-            sessionToken?.let { put("sessionToken", it) }
+            val token = sessionToken
+            if (token != null) put("sessionToken", token)
         }.toString()
 
-        val headers = mapOf(
-            "EyeDropper-Project" to PROJECT,
-            "X-VOT-Video-Id" to videoId,
-            "Authorization" to ("VOT " + hmacHex(SECRET_KEY, 0L, videoId))
-        )
-        val (code, text) = http(TRANSLATE_URL, "POST", payload, headers)
-        Logx.d("translate code=$code")
-        if (code !in 200..299) return@withContext Status("failed", message = "Сервер перевода ответил $code")
-        parseStatus(text)
+        val headers = HashMap<String, String>()
+        headers["EyeDropper-Project"] = PROJECT
+        headers["X-VOT-Video-Id"] = videoId
+        headers["Authorization"] = "VOT " + hmacHex(SECRET_KEY, 0L, videoId)
+
+        val result = http(TRANSLATE_URL, "POST", payload, headers)
+        Logx.d("translate code=" + result.first)
+        if (result.first !in 200..299) {
+            Status("failed", null, "Сервер перевода ответил " + result.first)
+        } else {
+            parseStatus(result.second)
+        }
     }
 
-    /** 2. Опрос готовности. */
+    /** 2. Опрос готовности перевода. */
     suspend fun checkStatus(videoId: String): Status = withContext(Dispatchers.IO) {
         val stamp = System.currentTimeMillis()
-        val headers = mapOf(
-            "X-VOT-Video-Id" to videoId,
-            "X-VOT-Timestamp" to stamp.toString(),
-            "X-VOT-Signature" to hmacHex(SECRET_KEY, stamp, videoId)
-        )
-        val (code, text) = http("$STATUS_URL?videoId=$videoId", "GET", null, headers)
-        if (code !in 200..299) return@withContext Status("pending", message = "HTTP $code")
-        parseStatus(text)
+        val headers = HashMap<String, String>()
+        headers["X-VOT-Video-Id"] = videoId
+        headers["X-VOT-Timestamp"] = stamp.toString()
+        headers["X-VOT-Signature"] = hmacHex(SECRET_KEY, stamp, videoId)
+        val url = STATUS_URL + "?videoId=" + videoId
+        val result = http(url, "GET", null, headers)
+        if (result.first !in 200..299) {
+            Status("pending", null, "HTTP " + result.first)
+        } else {
+            parseStatus(result.second)
+        }
     }
 
     private fun parseStatus(text: String): Status {
         if (text.isBlank()) return Status("pending")
-        return runCatching {
+        return try {
             val root = JSONObject(text)
             val state = root.optString("status", root.optString("state", "pending"))
             val result = root.optJSONObject("result") ?: root.optJSONObject("data")
-            val audio = result?.optString("url")?.takeIf { it.isNotBlank() }
-                ?: root.optString("url").takeIf { it.isNotBlank() }
-            val token = root.optString("sessionToken").takeIf { it.isNotBlank() }
-            if (token != null) sessionToken = token
-            Status(
-                state = state,
-                audioUrl = audio,
-                message = root.optString("message").takeIf { it.isNotBlank() }
-            )
-        }.getOrElse {
-            Logx.e("bad json: ${text.take(200)}")
+            var audio: String? = null
+            if (result != null) {
+                val u = result.optString("url", "")
+                if (u.isNotEmpty()) audio = u
+            }
+            if (audio == null) {
+                val u = root.optString("url", "")
+                if (u.isNotEmpty()) audio = u
+            }
+            val token = root.optString("sessionToken", "")
+            if (token.isNotEmpty()) sessionToken = token
+            val message = root.optString("message", "")
+            Status(state, audio, if (message.isEmpty()) null else message)
+        } catch (t: Throwable) {
+            Logx.e("bad json: " + text.take(200))
             Status("pending")
         }
     }
@@ -113,12 +123,12 @@ class VotClient {
     private fun hmacHex(key: String, timestamp: Long, videoId: String): String {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
-        val data = "$timestamp:$videoId".toByteArray(Charsets.UTF_8)
+        val data = (timestamp.toString() + ":" + videoId).toByteArray(Charsets.UTF_8)
         return mac.doFinal(data).joinToString("") { "%02x".format(it) }
     }
 
     companion object {
-        /** Публичный ключ подписи из VOT (не секрет, покупать ничего не нужно). */
+        /** Публичный ключ подписи из VOT: не секрет, покупать ничего не нужно. */
         private const val SECRET_KEY = "bt8xH3VOlb4mqf0nqAibnDOoiPlXsisf"
         private const val PROJECT = "youtube-vot-apk"
         private const val TRANSLATE_URL = "https://api.browser.yandex.ru/video-translation/translate"
