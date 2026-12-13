@@ -1,0 +1,2 @@
+-keep class com.zevoxx.youtubevot.** { *; }
+-dontwarn org.json.**
